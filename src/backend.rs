@@ -131,10 +131,55 @@ impl From<TerminalSize> for WindowSize {
     }
 }
 
+/// Where terminal input, resize requests and shutdown are sent.
+pub(crate) enum IoNotifier {
+    /// Local PTY driven by alacritty's event loop (original behavior).
+    Pty(Notifier),
+    /// External byte stream (e.g. an SSH channel) owned by the caller.
+    // shortcut: not constructed yet, `Terminal::with_io` will build it (ABOM-43).
+    #[allow(dead_code)]
+    Channel {
+        // Unbounded so `notify` never blocks or panics when called from the
+        // UI thread, which may run inside a Tokio runtime context.
+        input: mpsc::UnboundedSender<Vec<u8>>,
+        on_resize: Box<dyn Fn(WindowSize) + Send>,
+    },
+}
+
+impl IoNotifier {
+    fn notify<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
+        match self {
+            IoNotifier::Pty(notifier) => notifier.notify(bytes),
+            IoNotifier::Channel { input, .. } => {
+                // A closed channel means the session ended; the reader
+                // thread reports `Event::Exit`, so the error is ignored here.
+                let _ = input.send(bytes.into().into_owned());
+            },
+        }
+    }
+
+    fn on_resize(&mut self, size: WindowSize) {
+        match self {
+            IoNotifier::Pty(notifier) => notifier.on_resize(size),
+            IoNotifier::Channel { on_resize, .. } => on_resize(size),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            IoNotifier::Pty(notifier) => {
+                let _ = notifier.0.send(Msg::Shutdown);
+            },
+            // Dropping the sender closes the channel; nothing else to stop.
+            IoNotifier::Channel { .. } => {},
+        }
+    }
+}
+
 pub struct Backend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
-    notifier: Notifier,
+    notifier: IoNotifier,
     last_content: RenderableContent,
     pub(crate) url_regex: RegexSearch,
 }
@@ -176,7 +221,7 @@ impl Backend {
         let pty_event_loop =
             EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
 
-        let notifier = Notifier(pty_event_loop.channel());
+        let notifier = IoNotifier::Pty(Notifier(pty_event_loop.channel()));
 
         let _ = pty_event_loop.spawn();
 
@@ -571,7 +616,7 @@ impl Default for RenderableContent {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let _ = self.notifier.0.send(Msg::Shutdown);
+        self.notifier.shutdown();
     }
 }
 
