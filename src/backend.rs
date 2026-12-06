@@ -12,6 +12,7 @@ use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
     self, cell::Cell, test::TermSize, viewport_to_point, Term, TermMode,
 };
+use alacritty_terminal::vte::ansi;
 use alacritty_terminal::{tty, Grid};
 use iced::keyboard::Modifiers;
 use iced_core::Size;
@@ -620,11 +621,76 @@ impl Drop for Backend {
     }
 }
 
+/// Feeds output from an external byte stream (e.g. SSH) into `term`.
+///
+/// Runs on a dedicated OS thread, never in a Tokio task: `EventProxy` uses
+/// `blocking_send`, which panics inside an async context.
+///
+/// When every sender of `output` is dropped, `Event::Exit` is sent before the
+/// thread ends. Without it the subscription stream sees its event channel
+/// close unexpectedly and panics.
+// shortcut: not called yet, `Terminal::with_io` will start it (ABOM-43).
+#[allow(dead_code)]
+pub(crate) fn spawn_channel_reader(
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    event_proxy: EventProxy,
+    mut output: mpsc::Receiver<Vec<u8>>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("iced_term-channel-reader".into())
+        .spawn(move || {
+            // shortcut: synchronized updates (DEC 2026) have no timeout here,
+            // so a stream that stops mid-sync waits for its next bytes to
+            // render. Add `sync_timeout` handling if a remote app relies on it.
+            let mut parser: ansi::Processor = ansi::Processor::new();
+            while let Some(bytes) = output.blocking_recv() {
+                parser.advance(&mut *term.lock(), &bytes);
+                event_proxy.send_event(Event::Wakeup);
+            }
+            event_proxy.send_event(Event::Exit);
+        })
+}
+
 #[derive(Clone)]
 pub struct EventProxy(mpsc::Sender<Event>);
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let _ = self.0.blocking_send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_reader_renders_output_and_exits_on_close() {
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let event_proxy = EventProxy(event_tx);
+        let term = Arc::new(FairMutex::new(Term::new(
+            term::Config::default(),
+            &TerminalSize::default(),
+            event_proxy.clone(),
+        )));
+        let (output_tx, output_rx) = mpsc::channel(10);
+
+        let reader =
+            spawn_channel_reader(term.clone(), event_proxy, output_rx).unwrap();
+        output_tx.blocking_send(b"hi".to_vec()).unwrap();
+        drop(output_tx);
+        reader.join().unwrap();
+
+        let grid = term.lock().grid().clone();
+        let first_line: String =
+            (0..2).map(|col| grid[Line(0)][Column(col)].c).collect();
+        assert_eq!(first_line, "hi");
+
+        let mut events = vec![];
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        assert!(matches!(events.first(), Some(Event::Wakeup)));
+        assert!(matches!(events.last(), Some(Event::Exit)));
     }
 }
