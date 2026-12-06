@@ -132,13 +132,22 @@ impl From<TerminalSize> for WindowSize {
     }
 }
 
+/// Byte-stream IO for a terminal that is not backed by a local PTY,
+/// for example an SSH channel.
+pub struct TerminalIo {
+    /// Bytes from the remote side, rendered on screen.
+    pub output: mpsc::Receiver<Vec<u8>>,
+    /// Bytes produced by the user: keys, mouse reports and terminal replies.
+    pub input: mpsc::UnboundedSender<Vec<u8>>,
+    /// Called with `(columns, lines)` when the visible grid changes size.
+    pub on_resize: Box<dyn Fn(u16, u16) + Send>,
+}
+
 /// Where terminal input, resize requests and shutdown are sent.
 pub(crate) enum IoNotifier {
     /// Local PTY driven by alacritty's event loop (original behavior).
     Pty(Notifier),
     /// External byte stream (e.g. an SSH channel) owned by the caller.
-    // shortcut: not constructed yet, `Terminal::with_io` will build it (ABOM-43).
-    #[allow(dead_code)]
     Channel {
         // Unbounded so `notify` never blocks or panics when called from the
         // UI thread, which may run inside a Tokio runtime context.
@@ -198,26 +207,12 @@ impl Backend {
             ..tty::Options::default()
         };
 
-        let config = term::Config::default();
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
 
         let event_proxy = EventProxy(pty_event_proxy_sender);
-
-        let mut term = Term::new(config, &terminal_size, event_proxy.clone());
-
-        let cursor = term.grid_mut().cursor_cell().clone();
-
-        let initial_content = RenderableContent {
-            grid: term.grid().clone(),
-            selectable_range: None,
-            terminal_mode: *term.mode(),
-            terminal_size,
-            cursor: cursor.clone(),
-            hovered_hyperlink: None,
-        };
-
-        let term = Arc::new(FairMutex::new(term));
+        let (term, initial_content) =
+            Self::build_term(event_proxy.clone(), terminal_size);
 
         let pty_event_loop =
             EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
@@ -233,6 +228,53 @@ impl Backend {
             last_content: initial_content,
             url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
         })
+    }
+
+    /// Builds a backend fed by an external byte stream instead of a PTY.
+    pub fn with_io(
+        event_sender: mpsc::Sender<Event>,
+        io: TerminalIo,
+    ) -> Result<Self> {
+        let terminal_size = TerminalSize::default();
+        let event_proxy = EventProxy(event_sender);
+        let (term, initial_content) =
+            Self::build_term(event_proxy.clone(), terminal_size);
+
+        spawn_channel_reader(term.clone(), event_proxy, io.output)?;
+
+        let on_resize = io.on_resize;
+        let notifier = IoNotifier::Channel {
+            input: io.input,
+            on_resize: Box::new(move |size: WindowSize| {
+                on_resize(size.num_cols, size.num_lines)
+            }),
+        };
+
+        Ok(Self {
+            term,
+            size: terminal_size,
+            notifier,
+            last_content: initial_content,
+            url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
+        })
+    }
+
+    fn build_term(
+        event_proxy: EventProxy,
+        terminal_size: TerminalSize,
+    ) -> (Arc<FairMutex<Term<EventProxy>>>, RenderableContent) {
+        let mut term =
+            Term::new(term::Config::default(), &terminal_size, event_proxy);
+        let cursor = term.grid_mut().cursor_cell().clone();
+        let initial_content = RenderableContent {
+            grid: term.grid().clone(),
+            selectable_range: None,
+            terminal_mode: *term.mode(),
+            terminal_size,
+            cursor,
+            hovered_hyperlink: None,
+        };
+        (Arc::new(FairMutex::new(term)), initial_content)
     }
 
     pub fn handle(&mut self, cmd: Command) -> Action {
@@ -629,8 +671,6 @@ impl Drop for Backend {
 /// When every sender of `output` is dropped, `Event::Exit` is sent before the
 /// thread ends. Without it the subscription stream sees its event channel
 /// close unexpectedly and panics.
-// shortcut: not called yet, `Terminal::with_io` will start it (ABOM-43).
-#[allow(dead_code)]
 pub(crate) fn spawn_channel_reader(
     term: Arc<FairMutex<Term<EventProxy>>>,
     event_proxy: EventProxy,
@@ -692,5 +732,38 @@ mod tests {
         }
         assert!(matches!(events.first(), Some(Event::Wakeup)));
         assert!(matches!(events.last(), Some(Event::Exit)));
+    }
+
+    #[test]
+    fn with_io_echoes_input_back_to_screen() {
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (output_tx, output_rx) = mpsc::channel(10);
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let io = TerminalIo {
+            output: output_rx,
+            input: input_tx,
+            on_resize: Box::new(|_, _| {}),
+        };
+        let mut backend = Backend::with_io(event_tx, io).unwrap();
+
+        // Typed bytes leave through `input`; an echo server sends them back.
+        backend.handle(Command::Write(b"ok".to_vec()));
+        let typed = input_rx.try_recv().unwrap();
+        assert_eq!(typed, b"ok");
+        output_tx.blocking_send(typed).unwrap();
+        drop(output_tx);
+
+        // Wait for the reader thread to finish (it sends Exit last).
+        while let Some(event) = event_rx.blocking_recv() {
+            if matches!(event, Event::Exit) {
+                break;
+            }
+        }
+
+        let term = backend.term.lock();
+        let grid = term.grid();
+        let first_line: String =
+            (0..2).map(|col| grid[Line(0)][Column(col)].c).collect();
+        assert_eq!(first_line, "ok");
     }
 }
