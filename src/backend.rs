@@ -134,13 +134,18 @@ impl From<TerminalSize> for WindowSize {
 
 /// Byte-stream IO for a terminal that is not backed by a local PTY,
 /// for example an SSH channel.
+///
+/// It holds no channel type, so callers can back it with any channel.
 pub struct TerminalIo {
-    /// Bytes from the remote side, rendered on screen.
-    pub output: mpsc::Receiver<Vec<u8>>,
-    /// Bytes produced by the user: keys, mouse reports and terminal replies.
-    pub input: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes from the remote side, rendered on screen. It is consumed on a
+    /// dedicated thread, so `next()` may block; when it returns `None` the
+    /// stream is closed and the terminal exits.
+    pub output: Box<dyn Iterator<Item = Vec<u8>> + Send>,
+    /// Receives bytes produced by the user: keys, mouse reports and terminal
+    /// replies. It runs on the UI thread, so it must not block.
+    pub write: Box<dyn Fn(Vec<u8>) + Send>,
     /// Called with `(columns, lines)` when the visible grid changes size.
-    pub on_resize: Box<dyn Fn(u16, u16) + Send>,
+    pub resize: Box<dyn Fn(u16, u16) + Send>,
 }
 
 /// Where terminal input, resize requests and shutdown are sent.
@@ -149,10 +154,8 @@ pub(crate) enum IoNotifier {
     Pty(Notifier),
     /// External byte stream (e.g. an SSH channel) owned by the caller.
     Channel {
-        // Unbounded so `notify` never blocks or panics when called from the
-        // UI thread, which may run inside a Tokio runtime context.
-        input: mpsc::UnboundedSender<Vec<u8>>,
-        on_resize: Box<dyn Fn(WindowSize) + Send>,
+        write: Box<dyn Fn(Vec<u8>) + Send>,
+        resize: Box<dyn Fn(WindowSize) + Send>,
     },
 }
 
@@ -160,10 +163,8 @@ impl IoNotifier {
     fn notify<B: Into<Cow<'static, [u8]>>>(&self, bytes: B) {
         match self {
             IoNotifier::Pty(notifier) => notifier.notify(bytes),
-            IoNotifier::Channel { input, .. } => {
-                // A closed channel means the session ended; the reader
-                // thread reports `Event::Exit`, so the error is ignored here.
-                let _ = input.send(bytes.into().into_owned());
+            IoNotifier::Channel { write, .. } => {
+                write(bytes.into().into_owned())
             },
         }
     }
@@ -171,7 +172,7 @@ impl IoNotifier {
     fn on_resize(&mut self, size: WindowSize) {
         match self {
             IoNotifier::Pty(notifier) => notifier.on_resize(size),
-            IoNotifier::Channel { on_resize, .. } => on_resize(size),
+            IoNotifier::Channel { resize, .. } => resize(size),
         }
     }
 
@@ -180,7 +181,7 @@ impl IoNotifier {
             IoNotifier::Pty(notifier) => {
                 let _ = notifier.0.send(Msg::Shutdown);
             },
-            // Dropping the sender closes the channel; nothing else to stop.
+            // Dropping the closures releases the caller's channel ends.
             IoNotifier::Channel { .. } => {},
         }
     }
@@ -242,11 +243,11 @@ impl Backend {
 
         spawn_channel_reader(term.clone(), event_proxy, io.output)?;
 
-        let on_resize = io.on_resize;
+        let resize = io.resize;
         let notifier = IoNotifier::Channel {
-            input: io.input,
-            on_resize: Box::new(move |size: WindowSize| {
-                on_resize(size.num_cols, size.num_lines)
+            write: io.write,
+            resize: Box::new(move |size: WindowSize| {
+                resize(size.num_cols, size.num_lines)
             }),
         };
 
@@ -668,13 +669,12 @@ impl Drop for Backend {
 /// Runs on a dedicated OS thread, never in a Tokio task: `EventProxy` uses
 /// `blocking_send`, which panics inside an async context.
 ///
-/// When every sender of `output` is dropped, `Event::Exit` is sent before the
-/// thread ends. Without it the subscription stream sees its event channel
+/// When `output` ends, `Event::Exit` is sent before the thread ends. Without it the subscription stream sees its event channel
 /// close unexpectedly and panics.
 pub(crate) fn spawn_channel_reader(
     term: Arc<FairMutex<Term<EventProxy>>>,
     event_proxy: EventProxy,
-    mut output: mpsc::Receiver<Vec<u8>>,
+    output: impl Iterator<Item = Vec<u8>> + Send + 'static,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("iced_term-channel-reader".into())
@@ -683,7 +683,7 @@ pub(crate) fn spawn_channel_reader(
             // so a stream that stops mid-sync waits for its next bytes to
             // render. Add `sync_timeout` handling if a remote app relies on it.
             let mut parser: ansi::Processor = ansi::Processor::new();
-            while let Some(bytes) = output.blocking_recv() {
+            for bytes in output {
                 parser.advance(&mut *term.lock(), &bytes);
                 event_proxy.send_event(Event::Wakeup);
             }
@@ -713,11 +713,15 @@ mod tests {
             &TerminalSize::default(),
             event_proxy.clone(),
         )));
-        let (output_tx, output_rx) = mpsc::channel(10);
+        let (output_tx, output_rx) = std::sync::mpsc::channel();
 
-        let reader =
-            spawn_channel_reader(term.clone(), event_proxy, output_rx).unwrap();
-        output_tx.blocking_send(b"hi".to_vec()).unwrap();
+        let reader = spawn_channel_reader(
+            term.clone(),
+            event_proxy,
+            output_rx.into_iter(),
+        )
+        .unwrap();
+        output_tx.send(b"hi".to_vec()).unwrap();
         drop(output_tx);
         reader.join().unwrap();
 
@@ -737,20 +741,20 @@ mod tests {
     #[test]
     fn with_io_echoes_input_back_to_screen() {
         let (event_tx, mut event_rx) = mpsc::channel(100);
-        let (output_tx, output_rx) = mpsc::channel(10);
-        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let (output_tx, output_rx) = std::sync::mpsc::channel();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
         let io = TerminalIo {
-            output: output_rx,
-            input: input_tx,
-            on_resize: Box::new(|_, _| {}),
+            output: Box::new(output_rx.into_iter()),
+            write: Box::new(move |bytes| input_tx.send(bytes).unwrap()),
+            resize: Box::new(|_, _| {}),
         };
         let mut backend = Backend::with_io(event_tx, io).unwrap();
 
-        // Typed bytes leave through `input`; an echo server sends them back.
+        // Typed bytes leave through `write`; an echo server sends them back.
         backend.handle(Command::Write(b"ok".to_vec()));
         let typed = input_rx.try_recv().unwrap();
         assert_eq!(typed, b"ok");
-        output_tx.blocking_send(typed).unwrap();
+        output_tx.send(typed).unwrap();
         drop(output_tx);
 
         // Wait for the reader thread to finish (it sends Exit last).
